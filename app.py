@@ -245,7 +245,7 @@ def index():
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
     with get_db() as connection:
         context["meritve"] = connection.execute(
-            "SELECT * FROM meritve" + where + " ORDER BY datum_cas DESC, id DESC LIMIT 200", params
+            "SELECT * FROM meritve" + where + " ORDER BY datum_cas DESC, id DESC", params
         ).fetchall()
     filtered_latest = context["meritve"][0] if context["meritve"] else None
     context["latest"] = filtered_latest
