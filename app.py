@@ -48,6 +48,20 @@ def init_db():
             connection.execute("ALTER TABLE meritve ADD COLUMN vzorec INTEGER NOT NULL DEFAULT 0")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_meritve_datum ON meritve(datum_cas DESC)")
         connection.execute("CREATE TABLE IF NOT EXISTS nastavitve (kljuc TEXT PRIMARY KEY, vrednost TEXT NOT NULL)")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS upravljanje (
+                naprava TEXT PRIMARY KEY,
+                ime TEXT NOT NULL,
+                urnik_omogocen INTEGER NOT NULL DEFAULT 1,
+                zacetek TEXT NOT NULL DEFAULT '08:00',
+                konec TEXT NOT NULL DEFAULT '20:00',
+                rocno_stanje INTEGER
+            )
+        """)
+        connection.executemany(
+            "INSERT OR IGNORE INTO upravljanje (naprava, ime) VALUES (?, ?)",
+            [("crpalka", "Vodna črpalka"), ("luc", "Luč ob bazenu")],
+        )
         first_start = connection.execute(
             "INSERT OR IGNORE INTO nastavitve (kljuc, vrednost) VALUES ('vzorci_obdelani', '1')"
         ).rowcount == 1
@@ -110,6 +124,42 @@ def csrf_valid():
     expected = session.get("csrf_token", "")
     supplied = request.form.get("csrf_token", "")
     return bool(expected and supplied and hmac.compare_digest(expected, supplied))
+
+
+def get_device_controls():
+    now = datetime.now()
+    with get_db() as connection:
+        devices = connection.execute("SELECT * FROM upravljanje ORDER BY naprava").fetchall()
+    results = []
+    for device in devices:
+        start = datetime.strptime(device["zacetek"], "%H:%M").time()
+        end = datetime.strptime(device["konec"], "%H:%M").time()
+        current = now.time()
+        scheduled_on = False
+        if device["urnik_omogocen"] and start != end:
+            scheduled_on = start <= current < end if start < end else current >= start or current < end
+        manual = device["rocno_stanje"]
+        is_on = bool(manual) if manual is not None else scheduled_on
+        next_transition = None
+        mode = "Ročno" if manual is not None else "Po urniku" if device["urnik_omogocen"] else "Izklopljeno"
+        if manual is None and device["urnik_omogocen"] and start != end:
+            candidates = []
+            for offset in range(2):
+                base = (now + timedelta(days=offset)).date()
+                for clock, target_on in ((start, True), (end, False)):
+                    moment = datetime.combine(base, clock)
+                    if moment > now and target_on != is_on:
+                        candidates.append((moment, target_on))
+            if candidates:
+                next_transition, _ = min(candidates)
+        results.append({
+            "key": device["naprava"], "name": device["ime"], "enabled": bool(device["urnik_omogocen"]),
+            "start": device["zacetek"], "end": device["konec"], "manual": manual is not None,
+            "on": is_on, "mode": mode,
+            "next_transition": next_transition.isoformat() if next_transition else None,
+            "next_timestamp": next_transition.timestamp() if next_transition else None,
+        })
+    return results
 
 
 @app.context_processor
@@ -287,6 +337,65 @@ def delete_sample_data():
         cursor = connection.execute("DELETE FROM meritve WHERE vzorec = 1")
     flash(f"Izbrisanih vzorčnih zapisov: {cursor.rowcount}.", "success")
     return redirect(url_for("index"))
+
+
+@app.get("/upravljanje")
+def controls_page():
+    return render_template("controls.html", devices=get_device_controls())
+
+
+@app.post("/upravljanje/<device>/urnik")
+def save_device_schedule(device):
+    if not csrf_valid():
+        return "Varnostni žeton ni veljaven. Osveži stran in poskusi znova.", 400
+    start, end = request.form.get("zacetek", ""), request.form.get("konec", "")
+    try:
+        if device not in ("crpalka", "luc"):
+            raise ValueError
+        datetime.strptime(start, "%H:%M")
+        datetime.strptime(end, "%H:%M")
+        if request.form.get("omogocen") == "on" and start == end:
+            raise ValueError
+    except ValueError:
+        flash("Vnesi veljavno uro začetka in konca urnika.", "error")
+        return redirect(url_for("controls_page"))
+    enabled = int(request.form.get("omogocen") == "on")
+    with get_db() as connection:
+        connection.execute(
+            "UPDATE upravljanje SET urnik_omogocen = ?, zacetek = ?, konec = ?, rocno_stanje = NULL WHERE naprava = ?",
+            (enabled, start, end, device),
+        )
+    flash("Urnik je shranjen. Trenutno je prikaz v simulacijskem načinu.", "success")
+    return redirect(url_for("controls_page"))
+
+
+@app.post("/upravljanje/<device>/rocno/<int:state>")
+def set_device_manual(device, state):
+    if not csrf_valid():
+        return "Varnostni žeton ni veljaven. Osveži stran in poskusi znova.", 400
+    if device not in ("crpalka", "luc") or state not in (0, 1):
+        return "Neveljavno upravljanje naprave.", 400
+    with get_db() as connection:
+        connection.execute("UPDATE upravljanje SET rocno_stanje = ? WHERE naprava = ?", (state, device))
+    flash("Ročni način je vključen. Stanje je trenutno simulirano v aplikaciji.", "success")
+    return redirect(url_for("controls_page"))
+
+
+@app.post("/upravljanje/<device>/samodejno")
+def set_device_automatic(device):
+    if not csrf_valid():
+        return "Varnostni žeton ni veljaven. Osveži stran in poskusi znova.", 400
+    if device not in ("crpalka", "luc"):
+        return "Neznana naprava.", 404
+    with get_db() as connection:
+        connection.execute("UPDATE upravljanje SET rocno_stanje = NULL WHERE naprava = ?", (device,))
+    flash("Naprava ponovno sledi urniku.", "success")
+    return redirect(url_for("controls_page"))
+
+
+@app.get("/api/upravljanje")
+def api_controls():
+    return jsonify(devices=get_device_controls())
 
 
 @app.get("/api/podatki")
