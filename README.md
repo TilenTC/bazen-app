@@ -14,6 +14,6 @@ python app.py
 
 Na drugi napravi v domačem omrežju odpri `http://IP-NASLOV-PI:5000`. Naslov Raspberry Pi preveri z `hostname -I`.
 
-Aplikacija ponuja ročni vnos in validacijo meritev, lokalni graf, iskanje po zgodovini, brisanje zapisa ter izvoz CSV. Za trajno nastavitev podpisnega ključa Flask lahko pred zagonom nastaviš `BAZEN_SECRET_KEY`.
+Aplikacija ponuja ročni vnos in validacijo meritev, lokalni graf, koledarski pregled, filtriranje po datumu, iskanje po zgodovini, brisanje zapisa ter izvoz CSV. Če je baza ob prvem zagonu prazna, doda 20 jasno označenih vzorčnih meritev za prikaz koledarja in grafa. Vzorčne meritve lahko odstraniš z gumbom »Odstrani vzorce«; resničnih meritev se pri tem ne izbriše. Če baza že vsebuje podatke, se vzorci ne dodajo. Za trajno nastavitev podpisnega ključa Flask lahko pred zagonom nastaviš `BAZEN_SECRET_KEY`.
 
 Vrednosti kakovosti vode so informativne. Upoštevaj navodila proizvajalca in lokalne predpise.

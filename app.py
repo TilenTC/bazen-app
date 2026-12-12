@@ -1,10 +1,11 @@
 import csv
+import calendar
 import hmac
 import io
 import os
 import secrets
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from flask import Flask, Response, flash, jsonify, redirect, render_template, request, session, url_for
@@ -38,10 +39,71 @@ def init_db():
                 alkalnost REAL,
                 temperatura REAL,
                 dodano TEXT,
-                opombe TEXT
+                opombe TEXT,
+                vzorec INTEGER NOT NULL DEFAULT 0
             )
         """)
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(meritve)")}
+        if "vzorec" not in columns:
+            connection.execute("ALTER TABLE meritve ADD COLUMN vzorec INTEGER NOT NULL DEFAULT 0")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_meritve_datum ON meritve(datum_cas DESC)")
+        connection.execute("CREATE TABLE IF NOT EXISTS nastavitve (kljuc TEXT PRIMARY KEY, vrednost TEXT NOT NULL)")
+        first_start = connection.execute(
+            "INSERT OR IGNORE INTO nastavitve (kljuc, vrednost) VALUES ('vzorci_obdelani', '1')"
+        ).rowcount == 1
+        if first_start and connection.execute("SELECT COUNT(*) FROM meritve").fetchone()[0] == 0:
+            seed_sample_data(connection)
+
+
+def seed_sample_data(connection):
+    """Add clearly labelled demo data once, only when the database is empty."""
+    today = datetime.now().date()
+    for day in range(19, -1, -1):
+        date = today - timedelta(days=day)
+        # A gentle trend with enough variation to make the chart useful.
+        ph = round(7.25 + ((day * 7) % 13) / 100 + (0.08 if day % 6 == 0 else 0), 2)
+        chlorine = round(1.35 + ((day * 11) % 10) / 10, 2)
+        connection.execute("""
+            INSERT INTO meritve
+            (datum_cas, ph, prosti_klor, cya, alkalnost, temperatura, dodano, opombe, vzorec)
+            VALUES (?, ?, ?, 30, ?, ?, ?, ?, 1)
+        """, (
+            f"{date.isoformat()} 09:00", ph, chlorine,
+            90 + (day * 3) % 20, round(24.0 + ((day * 5) % 18) / 10, 1),
+            "VZORČNI PODATEK", "Primer za prikaz koledarja in grafa — lahko izbrišeš.",
+        ))
+
+
+def calendar_context(month_value, selected_day):
+    today = datetime.now().date()
+    try:
+        year, month = map(int, month_value.split("-"))
+        if month < 1 or month > 12 or year < 2000 or year > 2100:
+            raise ValueError
+    except (ValueError, AttributeError):
+        year, month = today.year, today.month
+    weeks = calendar.Calendar(firstweekday=0).monthdatescalendar(year, month)
+    start = f"{year:04d}-{month:02d}-01"
+    end = f"{year + (month == 12):04d}-{1 if month == 12 else month + 1:02d}-01"
+    with get_db() as connection:
+        rows = connection.execute(
+            "SELECT substr(datum_cas,1,10) AS dan, COUNT(*) AS stevilo FROM meritve "
+            "WHERE datum_cas >= ? AND datum_cas < ? GROUP BY dan", (start, end)
+        ).fetchall()
+    counts = {row["dan"]: row["stevilo"] for row in rows}
+    month_date = datetime(year, month, 1)
+    prev_month = datetime(year - (month == 1), 12 if month == 1 else month - 1, 1)
+    next_month = datetime(year + (month == 12), 1 if month == 12 else month + 1, 1)
+    month_names = ("", "januar", "februar", "marec", "april", "maj", "junij",
+                   "julij", "avgust", "september", "oktober", "november", "december")
+    return {
+        "calendar_weeks": weeks, "calendar_counts": counts,
+        "calendar_month": month_date.strftime("%Y-%m"),
+        "calendar_title": f"{month_names[month]} {year}",
+        "calendar_prev": prev_month.strftime("%Y-%m"),
+        "calendar_next": next_month.strftime("%Y-%m"),
+        "selected_day": selected_day,
+    }
 
 
 def csrf_valid():
@@ -89,6 +151,7 @@ def dashboard_context():
             "SELECT * FROM meritve ORDER BY datum_cas DESC, id DESC LIMIT 50"
         ).fetchall()
         total = connection.execute("SELECT COUNT(*) FROM meritve").fetchone()[0]
+        samples = connection.execute("SELECT COUNT(*) FROM meritve WHERE vzorec = 1").fetchone()[0]
 
     latest = measurements[0] if measurements else None
     ph_status = status_for(latest["ph"], "ph") if latest else status_for(None, "ph")
@@ -108,6 +171,7 @@ def dashboard_context():
         "meritve": measurements,
         "latest": latest,
         "total": total,
+        "samples": samples,
         "ph_status": ph_status,
         "chlorine_status": chlorine_status,
         "overall": overall,
@@ -157,6 +221,49 @@ def index():
             flash("Shranjevanje ni uspelo. Preveri prostor in dovoljenja za datoteko baze.", "error")
 
     context = dashboard_context()
+    date_from = request.args.get("od", "").strip()
+    date_to = request.args.get("do", "").strip()
+    selected_day = request.args.get("dan", "").strip()
+    if selected_day:
+        date_from = date_to = selected_day
+    def valid_date(value):
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+            return True
+        except ValueError:
+            return not value
+    if not valid_date(date_from) or not valid_date(date_to) or (date_from and date_to and date_from > date_to):
+        flash("Izberi veljaven časovni razpon.", "error")
+        date_from = date_to = selected_day = ""
+    conditions, params = [], []
+    if date_from:
+        conditions.append("datum_cas >= ?")
+        params.append(date_from + " 00:00")
+    if date_to:
+        conditions.append("datum_cas < ?")
+        params.append((datetime.strptime(date_to, "%Y-%m-%d").date() + timedelta(days=1)).isoformat() + " 00:00")
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    with get_db() as connection:
+        context["meritve"] = connection.execute(
+            "SELECT * FROM meritve" + where + " ORDER BY datum_cas DESC, id DESC LIMIT 200", params
+        ).fetchall()
+    filtered_latest = context["meritve"][0] if context["meritve"] else None
+    context["latest"] = filtered_latest
+    context["ph_status"] = status_for(filtered_latest["ph"], "ph") if filtered_latest else status_for(None, "ph")
+    context["chlorine_status"] = (
+        status_for(filtered_latest["prosti_klor"], "chlorine", filtered_latest["cya"])
+        if filtered_latest else status_for(None, "chlorine")
+    )
+    if not filtered_latest:
+        context["overall"] = {"label": "Za izbrano obdobje ni meritev", "tone": "neutral"}
+    elif (filtered_latest["ph"] is not None and filtered_latest["prosti_klor"] is not None
+          and context["ph_status"]["tone"] == "good" and context["chlorine_status"]["tone"] == "good"):
+        context["overall"] = {"label": "Osnovni parametri so v območju", "tone": "good"}
+    else:
+        context["overall"] = {"label": "Preveri zadnje meritve", "tone": "warn"}
+    context["date_from"], context["date_to"] = date_from, date_to
+    month = request.args.get("mesec", datetime.now().strftime("%Y-%m"))
+    context.update(calendar_context(month, selected_day))
     context["form_data"] = request.form.to_dict() if request.method == "POST" else {}
     return render_template("index.html", **context)
 
@@ -172,11 +279,34 @@ def delete_measurement(measurement_id):
     return redirect(url_for("index"))
 
 
+@app.post("/vzorci/izbrisi")
+def delete_sample_data():
+    if not csrf_valid():
+        return "Varnostni žeton ni veljaven. Osveži stran in poskusi znova.", 400
+    with get_db() as connection:
+        cursor = connection.execute("DELETE FROM meritve WHERE vzorec = 1")
+    flash(f"Izbrisanih vzorčnih zapisov: {cursor.rowcount}.", "success")
+    return redirect(url_for("index"))
+
+
 @app.get("/api/podatki")
 def api_podatki():
+    date_from, date_to = request.args.get("od", ""), request.args.get("do", "")
+    conditions, params = [], []
+    if date_from:
+        conditions.append("datum_cas >= ?")
+        params.append(date_from + " 00:00")
+    if date_to:
+        conditions.append("datum_cas < ?")
+        try:
+            next_day = datetime.strptime(date_to, "%Y-%m-%d").date() + timedelta(days=1)
+        except ValueError:
+            return jsonify({"error": "Neveljaven datum."}), 400
+        params.append(next_day.isoformat() + " 00:00")
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
     with get_db() as connection:
         rows = connection.execute(
-            "SELECT * FROM meritve ORDER BY datum_cas DESC, id DESC LIMIT 180"
+            "SELECT * FROM meritve" + where + " ORDER BY datum_cas DESC, id DESC LIMIT 1000", params
         ).fetchall()
     return jsonify([dict(row) for row in reversed(rows)])
 
