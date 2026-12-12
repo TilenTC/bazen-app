@@ -196,12 +196,20 @@ def status_for(value, kind, cya=None):
 
 
 def dashboard_context():
+    now = datetime.now()
+    week_start = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
     with get_db() as connection:
         measurements = connection.execute(
             "SELECT * FROM meritve ORDER BY datum_cas DESC, id DESC LIMIT 50"
         ).fetchall()
         total = connection.execute("SELECT COUNT(*) FROM meritve").fetchone()[0]
         samples = connection.execute("SELECT COUNT(*) FROM meritve WHERE vzorec = 1").fetchone()[0]
+        week = connection.execute("""
+            SELECT COUNT(*) AS stevilo,
+                   AVG(ph) AS ph_avg, MIN(ph) AS ph_min, MAX(ph) AS ph_max,
+                   AVG(prosti_klor) AS klor_avg, MIN(prosti_klor) AS klor_min, MAX(prosti_klor) AS klor_max
+            FROM meritve WHERE datum_cas >= ?
+        """, (week_start,)).fetchone()
 
     latest = measurements[0] if measurements else None
     ph_status = status_for(latest["ph"], "ph") if latest else status_for(None, "ph")
@@ -222,11 +230,12 @@ def dashboard_context():
         "latest": latest,
         "total": total,
         "samples": samples,
+        "week": week,
         "ph_status": ph_status,
         "chlorine_status": chlorine_status,
         "overall": overall,
         "chlorine_min": 2 if latest and latest["cya"] is not None and latest["cya"] > 0 else CHLORINE_MIN,
-        "now": datetime.now().strftime("%Y-%m-%dT%H:%M"),
+        "now": now.strftime("%Y-%m-%dT%H:%M"),
     }
 
 
